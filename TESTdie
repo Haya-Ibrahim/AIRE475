@@ -1,0 +1,590 @@
+import time
+import numpy as np
+import cv2
+from dataclasses import dataclass
+from ultralytics import YOLO
+from picamera2 import Picamera2
+
+# =========================================================
+# 0) PARAMETERS YOU MUST TUNE
+# =========================================================
+
+# --- YOLO model ---
+YOLO_MODEL_PATH = "/home/haya/yolo/yolo11n_ncnn_model"  # NCNN folder OR .pt
+
+# --- Camera ---
+FRAME_W, FRAME_H = 640, 480
+FPS_LIMIT = 25  # reduce if laggy
+
+# --- (Optional) Bird's-eye ---
+USE_BIRDSEYE = False  # start False; if lane unstable, set True and tune SRC_PTS
+SRC_PTS = np.float32([
+    [220, 260],  # TL  <-- tune if USE_BIRDSEYE=True
+    [420, 260],  # TR
+    [600, 470],  # BR
+    [ 40, 470],  # BL
+])
+DST_PTS = np.float32([
+    [0, 0],
+    [FRAME_W, 0],
+    [FRAME_W, FRAME_H],
+    [0, FRAME_H],
+])
+
+# --- ROI (lane detection region) ---
+ROI_TOP = int(FRAME_H * 0.50)  # <-- tune (0.40 - 0.65 typical)
+
+# --- HSV thresholds (tune to your lighting) ---
+# Yellow lane boundary
+YELLOW_LO = (15, 80, 80)
+YELLOW_HI = (40, 255, 255)
+
+# White lane boundary (solid + dashed)
+WHITE_LO = (0, 0, 180)
+WHITE_HI = (180, 50, 255)
+
+# --- Edge/Hough ---
+GAUSS_BLUR = (5, 5)
+CANNY_LO, CANNY_HI = 40, 140
+
+HOUGH_RHO = 1
+HOUGH_THETA = np.pi / 180
+HOUGH_THRESH = 40
+HOUGH_MIN_LINE = 30
+HOUGH_MAX_GAP = 120
+
+# --- Lane fallback width (pixels at bottom, in your lane_view) ---
+LANE_WIDTH_PX = 260  # <-- tune; used if only one boundary found
+
+# --- Lane controller (PID1) ---
+KP_LANE = 0.0040
+KD_LANE = 0.0015
+MAX_TURN = 0.35
+
+# --- Obstacle avoid controller (PID2) ---
+KP_AVOID = 0.0060
+KD_AVOID = 0.0020
+MAX_AVOID = 0.45
+
+# --- Speed control ---
+BASE_SPEED = 0.35
+MIN_SPEED = 0.18
+CURVE_SLOW_K = 0.0015  # slow on curves proportional to |lane_error|
+
+# --- MIO proximity proxy (bbox bottom y) ---
+SLOW_BOTTOMY = int(FRAME_H * 0.72)  # <-- tune
+STOP_BOTTOMY = int(FRAME_H * 0.85)  # <-- tune
+
+# YOLO classes considered as obstacles (edit)
+OBSTACLE_CLASSES = {"person", "bottle", "chair", "stop sign", "traffic cone"}
+
+# --- Tracking / Kalman ---
+IOU_MATCH_THRESH = 0.25
+MAX_TRACK_AGE = 10  # frames
+KALMAN_Q = 1e-2
+KALMAN_R = 2e-1
+
+
+# =========================================================
+# 1) MOTOR OUTPUT (replace with your robot motor control)
+# =========================================================
+def set_motor_speeds(left: float, right: float):
+    """
+    Replace this with GPIO/PWM motor code.
+    left/right expected roughly in [-1, 1].
+    """
+    # print(f"Motors: L={left:.2f}, R={right:.2f}")
+    pass
+
+
+# =========================================================
+# 2) PD CONTROLLER
+# =========================================================
+class PD:
+    def _init_(self, kp, kd, out_clip):
+        self.kp = kp
+        self.kd = kd
+        self.out_clip = out_clip
+        self.last_err = 0.0
+        self.last_t = time.time()
+
+    def step(self, err):
+        t = time.time()
+        dt = max(t - self.last_t, 1e-3)
+        derr = (err - self.last_err) / dt
+        out = self.kp * err + self.kd * derr
+        out = float(np.clip(out, -self.out_clip, self.out_clip))
+        self.last_err = err
+        self.last_t = t
+        return out
+
+
+# =========================================================
+# 3) KALMAN TRACKING FOR OBSTACLES
+# =========================================================
+class Kalman2D:
+    # state: [x, y, vx, vy]
+    def _init_(self, x, y):
+        self.x = np.array([x, y, 0.0, 0.0], dtype=np.float32)
+        self.P = np.eye(4, dtype=np.float32) * 10.0
+
+    def predict(self, dt):
+        F = np.array([
+            [1, 0, dt, 0],
+            [0, 1, 0, dt],
+            [0, 0, 1,  0],
+            [0, 0, 0,  1],
+        ], dtype=np.float32)
+        Q = np.eye(4, dtype=np.float32) * KALMAN_Q
+        self.x = F @ self.x
+        self.P = F @ self.P @ F.T + Q
+
+    def update(self, mx, my):
+        H = np.array([[1, 0, 0, 0],
+                      [0, 1, 0, 0]], dtype=np.float32)
+        R = np.eye(2, dtype=np.float32) * KALMAN_R
+        z = np.array([mx, my], dtype=np.float32)
+
+        y = z - (H @ self.x)
+        S = H @ self.P @ H.T + R
+        K = self.P @ H.T @ np.linalg.inv(S)
+
+        self.x = self.x + (K @ y)
+        I = np.eye(4, dtype=np.float32)
+        self.P = (I - K @ H) @ self.P
+
+    @property
+    def pos(self):
+        return float(self.x[0]), float(self.x[1])
+
+    @property
+    def vel(self):
+        return float(self.x[2]), float(self.x[3])
+
+
+@dataclass
+class Track:
+    tid: int
+    kf: Kalman2D
+    bbox: tuple  # (x1,y1,x2,y2)
+    cls_name: str
+    age: int = 0
+
+
+def iou(boxA, boxB):
+    xA = max(boxA[0], boxB[0])
+    yA = max(boxA[1], boxB[1])
+    xB = min(boxA[2], boxB[2])
+    yB = min(boxA[3], boxB[3])
+    interW = max(0, xB - xA)
+    interH = max(0, yB - yA)
+    inter = interW * interH
+    if inter <= 0:
+        return 0.0
+    areaA = (boxA[2] - boxA[0]) * (boxA[3] - boxA[1])
+    areaB = (boxB[2] - boxB[0]) * (boxB[3] - boxB[1])
+    return inter / float(areaA + areaB - inter + 1e-6)
+
+
+def yolo_detections(model, frame_bgr):
+    res = model(frame_bgr, verbose=False)
+    r0 = res[0]
+    dets = []
+    if r0.boxes is None or len(r0.boxes) == 0:
+        return dets
+
+    names = r0.names
+    boxes = r0.boxes.xyxy.cpu().numpy()
+    confs = r0.boxes.conf.cpu().numpy()
+    clss  = r0.boxes.cls.cpu().numpy().astype(int)
+
+    for bb, cf, ci in zip(boxes, confs, clss):
+        cls_name = names[int(ci)]
+        if cls_name in OBSTACLE_CLASSES and float(cf) >= 0.35:
+            x1, y1, x2, y2 = map(float, bb)
+            dets.append((cls_name, float(cf), (x1, y1, x2, y2)))
+    return dets
+
+
+def update_tracks(tracks, dets, dt, next_id):
+    for tr in tracks:
+        tr.kf.predict(dt)
+        tr.age += 1
+
+    used_det = set()
+
+    for tr in tracks:
+        best_i, best_j = 0.0, -1
+        for j, (_, _, bb) in enumerate(dets):
+            if j in used_det:
+                continue
+            v = iou(tr.bbox, bb)
+            if v > best_i:
+                best_i, best_j = v, j
+
+        if best_j >= 0 and best_i >= IOU_MATCH_THRESH:
+            cls_name, conf, bb = dets[best_j]
+            cx = 0.5 * (bb[0] + bb[2])
+            cy = 0.5 * (bb[1] + bb[3])
+            tr.kf.update(cx, cy)
+            tr.bbox = bb
+            tr.cls_name = cls_name
+            tr.age = 0
+            used_det.add(best_j)
+
+    for j, (cls_name, conf, bb) in enumerate(dets):
+        if j in used_det:
+            continue
+        cx = 0.5 * (bb[0] + bb[2])
+        cy = 0.5 * (bb[1] + bb[3])
+        tracks.append(Track(tid=next_id, kf=Kalman2D(cx, cy), bbox=bb, cls_name=cls_name, age=0))
+        next_id += 1
+
+    tracks = [tr for tr in tracks if tr.age <= MAX_TRACK_AGE]
+    return tracks, next_id
+
+
+def choose_mio(tracks):
+    if not tracks:
+        return None
+    # closest proxy: largest bbox bottom y
+    best = None
+    best_bottom = -1
+    for tr in tracks:
+        bottom = tr.bbox[3]
+        if bottom > best_bottom:
+            best_bottom = bottom
+            best = tr
+    return best
+
+
+# =========================================================
+# 4) LANE DETECTION (Flexible: yellow + white, any lane side)
+# =========================================================
+def segment_yellow_white(frame_bgr):
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    mask_y = cv2.inRange(hsv, YELLOW_LO, YELLOW_HI)
+    mask_w = cv2.inRange(hsv, WHITE_LO, WHITE_HI)
+    mask = cv2.bitwise_or(mask_y, mask_w)
+
+    # denoise / fill
+    mask = cv2.GaussianBlur(mask, (5, 5), 0)
+    kernel = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    return mask
+
+
+def edges_from_mask(mask):
+    # Canny expects 8-bit image
+    edges = cv2.Canny(mask, CANNY_LO, CANNY_HI)
+    return edges
+
+
+def apply_roi(binary_img):
+    roi = np.zeros_like(binary_img)
+    roi[ROI_TOP:FRAME_H, :] = binary_img[ROI_TOP:FRAME_H, :]
+    return roi
+
+
+def hough_lines(edges_roi):
+    return cv2.HoughLinesP(
+        edges_roi,
+        rho=HOUGH_RHO,
+        theta=HOUGH_THETA,
+        threshold=HOUGH_THRESH,
+        minLineLength=HOUGH_MIN_LINE,
+        maxLineGap=HOUGH_MAX_GAP,
+    )
+
+
+def fit_lines_from_segments(lines):
+    """
+    Fit multiple candidate lane boundary lines using points from segments.
+    Model: x = m*y + b (stable for near-vertical lines)
+    Returns list of (m,b)
+    """
+    if lines is None:
+        return []
+
+    pts = []
+    for l in lines[:, 0]:
+        x1, y1, x2, y2 = l
+        # ignore almost-horizontal
+        if abs(y2 - y1) < 8:
+            continue
+        pts.append((x1, y1, x2, y2))
+
+    if not pts:
+        return []
+
+    # cluster segments roughly into left-ish / right-ish based on their x at bottom
+    y_eval = FRAME_H - 5
+    candidates = []
+
+    for (x1, y1, x2, y2) in pts:
+        # fit line for this segment: x = m*y + b
+        m = (x2 - x1) / (y2 - y1)
+        if abs(m) < 0.2:
+            continue
+        b = x1 - m * y1
+        # compute where it hits bottom
+        x_at_bottom = m * y_eval + b
+        candidates.append((x_at_bottom, m, b))
+
+    # If there are lots of segments, keep strongest ones around the center region
+    # Sort by closeness to image center (we want lane boundaries near us)
+    cx = FRAME_W * 0.5
+    candidates.sort(key=lambda t: abs(t[0] - cx))
+    candidates = candidates[:25]  # cap
+
+    fits = [(float(m), float(b)) for (_, m, b) in candidates]
+    return fits
+
+
+def pick_best_left_right(fits, y_eval, img_center):
+    """
+    FLEXIBLE selection:
+    - left boundary = line with x_at_bottom closest to center from the left (max x < center)
+    - right boundary = line with x_at_bottom closest to center from the right (min x > center)
+    """
+    left = []
+    right = []
+
+    for (m, b) in fits:
+        x = m * y_eval + b
+        if x < img_center:
+            left.append((x, (m, b)))
+        else:
+            right.append((x, (m, b)))
+
+    best_left = max(left, key=lambda t: t[0])[1] if left else None
+    best_right = min(right, key=lambda t: t[0])[1] if right else None
+    return best_left, best_right
+
+
+def lane_center_from_boundaries(left_fit, right_fit, y_eval, img_center):
+    """
+    If one boundary missing, synthesize using LANE_WIDTH_PX.
+    """
+    xL = None
+    xR = None
+
+    if left_fit is not None:
+        mL, bL = left_fit
+        xL = mL * y_eval + bL
+
+    if right_fit is not None:
+        mR, bR = right_fit
+        xR = mR * y_eval + bR
+
+    if xL is not None and xR is not None:
+        lane_center = 0.5 * (xL + xR)
+        return lane_center, xL, xR
+
+    if xL is None and xR is not None:
+        # synth left
+        xL = xR - LANE_WIDTH_PX
+        lane_center = 0.5 * (xL + xR)
+        return lane_center, xL, xR
+
+    if xR is None and xL is not None:
+        # synth right
+        xR = xL + LANE_WIDTH_PX
+        lane_center = 0.5 * (xL + xR)
+        return lane_center, xL, xR
+
+    return None, None, None
+
+
+# =========================================================
+# 5) AVOIDANCE ERROR FROM MIO
+# =========================================================
+def compute_avoidance_error(mio):
+    if mio is None:
+        return 0.0, 0.0
+
+    x, y = mio.kf.pos
+    x1, y1, x2, y2 = mio.bbox
+    bottom = y2
+
+    # proximity 0..1
+    prox = 0.0
+    if bottom >= SLOW_BOTTOMY:
+        prox = min(1.0, (bottom - SLOW_BOTTOMY) / max(1.0, (STOP_BOTTOMY - SLOW_BOTTOMY)))
+
+    # obstacle lateral position relative to center
+    img_center = FRAME_W * 0.5
+    lateral = x - img_center  # obstacle right => +, left => -
+
+    # steer away from obstacle:
+    # obstacle right => steer left => negative steer value
+    # so avoid_err should be +lateral to push opposite? weâll convert via PD output sign.
+    # We'll define avoid_err = lateral (then PD output is clipped and fused).
+    avoid_err = lateral * prox
+
+    return avoid_err, prox
+
+
+# =========================================================
+# 6) MAIN LOOP
+# =========================================================
+def main():
+    model = YOLO(YOLO_MODEL_PATH)
+
+    picam2 = Picamera2()
+    picam2.configure(picam2.create_preview_configuration(main={"size": (FRAME_W, FRAME_H)}))
+    picam2.start()
+
+    lane_pd = PD(KP_LANE, KD_LANE, MAX_TURN)
+    avoid_pd = PD(KP_AVOID, KD_AVOID, MAX_AVOID)
+
+    if USE_BIRDSEYE:
+        M = cv2.getPerspectiveTransform(SRC_PTS, DST_PTS)
+    else:
+        M = None
+
+    tracks = []
+    next_id = 1
+
+    last_time = time.time()
+    last_frame_time = 0.0
+
+    print("[INFO] Running Option 2 Flexible Lane + YOLO + Kalman. Press 'q' to quit.")
+
+    try:
+        while True:
+            now = time.time()
+            dt = max(now - last_time, 1e-3)
+            last_time = now
+
+            if FPS_LIMIT > 0 and (now - last_frame_time) < (1.0 / FPS_LIMIT):
+                continue
+            last_frame_time = now
+
+            # ---- Input frame ----
+            frame_rgb = picam2.capture_array()
+            frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+
+            # ---- Lane view (optional birdseye) ----
+            lane_view = frame_bgr
+            if USE_BIRDSEYE:
+                lane_view = cv2.warpPerspective(frame_bgr, M, (FRAME_W, FRAME_H))
+
+            # ---- Convert to HSV/gray space + filter (flow step) ----
+            mask = segment_yellow_white(lane_view)
+
+            # ---- Edge detection (flow step) ----
+            edges = edges_from_mask(mask)
+
+            # ---- ROI (flow step) ----
+            edges_roi = apply_roi(edges)
+
+            # ---- Hough transform (flow step) ----
+            lines = hough_lines(edges_roi)
+
+            # ---- Group segments -> pick left/right boundaries flexibly ----
+            fits = fit_lines_from_segments(lines)
+            y_eval = FRAME_H - 5
+            img_center = FRAME_W * 0.5
+            left_fit, right_fit = pick_best_left_right(fits, y_eval, img_center)
+
+            # ---- Lane center ----
+            lane_center, xL, xR = lane_center_from_boundaries(left_fit, right_fit, y_eval, img_center)
+
+            # ---- YOLO detection (flow step) ----
+            dets = yolo_detections(model, frame_bgr)
+
+            # ---- ID assignment + Kalman tracking (flow step) ----
+            tracks, next_id = update_tracks(tracks, dets, dt, next_id)
+
+            # ---- MIO selection (flow step) ----
+            mio = choose_mio(tracks)
+
+            # ---- PID1 lane tracking (flow step) ----
+            if lane_center is None:
+                # No lane => stop (or creep slowly)
+                set_motor_speeds(0.0, 0.0)
+                vis_lane = lane_view.copy()
+                cv2.imshow("lane_view", vis_lane)
+                cv2.imshow("mask", mask)
+                cv2.imshow("edges_roi", edges_roi)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+                continue
+
+            lane_err = (img_center - lane_center)  # flip if steering wrong
+            steer_lane = lane_pd.step(lane_err)
+
+            # ---- PID2 avoidance (flow step) ----
+            avoid_err, prox = compute_avoidance_error(mio)
+            # IMPORTANT: if avoidance steers wrong, flip sign here:
+            steer_avoid = -avoid_pd.step(avoid_err)
+
+            # ---- Combine PID outputs (flow step) ----
+            steer = steer_lane + steer_avoid
+            steer = float(np.clip(steer, -MAX_AVOID, MAX_AVOID))
+
+            # ---- Speed policy: slow on curves + slow near obstacle ----
+            speed = BASE_SPEED - CURVE_SLOW_K * abs(lane_err)
+            speed = float(np.clip(speed, MIN_SPEED, BASE_SPEED))
+
+            if prox > 0:
+                speed = speed * (1.0 - 0.6 * prox)
+
+            # Stop if obstacle too close
+            if mio is not None:
+                if mio.bbox[3] >= STOP_BOTTOMY:
+                    speed = 0.0
+
+            # Differential mix
+            left_cmd = float(np.clip(speed - steer, -1.0, 1.0))
+            right_cmd = float(np.clip(speed + steer, -1.0, 1.0))
+            set_motor_speeds(left_cmd, right_cmd)
+
+            # ---- Visualization ----
+            vis_lane = lane_view.copy()
+
+            # draw ROI line
+            cv2.line(vis_lane, (0, ROI_TOP), (FRAME_W, ROI_TOP), (0, 255, 255), 2)
+
+            # draw Hough segments
+            if lines is not None:
+                for l in lines[:, 0]:
+                    x1, y1, x2, y2 = l
+                    cv2.line(vis_lane, (x1, y1), (x2, y2), (255, 0, 0), 2)
+
+            # draw selected boundaries at y_eval
+            if xL is not None:
+                cv2.circle(vis_lane, (int(xL), int(y_eval)), 7, (0, 0, 255), -1)  # red
+            if xR is not None:
+                cv2.circle(vis_lane, (int(xR), int(y_eval)), 7, (0, 255, 0), -1)  # green
+
+            # draw lane center + image center
+            cv2.circle(vis_lane, (int(lane_center), int(y_eval)), 8, (0, 255, 255), -1)
+            cv2.line(vis_lane, (int(img_center), ROI_TOP), (int(img_center), FRAME_H), (255, 255, 255), 1)
+
+            # draw tracks on original frame
+            vis_det = frame_bgr.copy()
+            for tr in tracks:
+                x1, y1, x2, y2 = map(int, tr.bbox)
+                color = (0, 255, 0)
+                if mio is not None and tr.tid == mio.tid:
+                    color = (0, 0, 255)
+                cv2.rectangle(vis_det, (x1, y1), (x2, y2), color, 2)
+                cv2.putText(vis_det, f"ID{tr.tid}:{tr.cls_name}", (x1, max(0, y1 - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+
+            cv2.imshow("lane_view", vis_lane)
+            cv2.imshow("mask", mask)
+            cv2.imshow("edges_roi", edges_roi)
+            cv2.imshow("yolo_tracks", vis_det)
+
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+
+    finally:
+        cv2.destroyAllWindows()
+
+
+if _name_ == "_main_":
+    main()
